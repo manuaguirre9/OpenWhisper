@@ -14,6 +14,11 @@ DEFAULT_CONFIG = {
     "language": "es",
     "model_size": "small",
     "microphone": "default",
+    # El micrófono se identifica por NOMBRE y API de audio, no por el índice:
+    # el índice cambia cada vez que Windows reenumera dispositivos. Ver
+    # audio_devices.py. None = predeterminado del sistema.
+    "microphone_name": None,
+    "microphone_hostapi": None,
     "hotkey": "ctrl+windows",
     "ducking_percentage": 30,
     "custom_vocabulary": "",

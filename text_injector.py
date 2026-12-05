@@ -70,6 +70,20 @@ if WIN32:
                 raise OSError(f"SendInput entregó {sent}/{len(inputs)} eventos")
             time.sleep(0.005)
 
+    def send_ctrl_v() -> None:
+        """Ctrl+V por SendInput. Antes era pyautogui.hotkey, que tiene un
+        "fail-safe": si el mouse está en una esquina de la pantalla, LEVANTA
+        una excepción en vez de pegar. MEDIDO en el log: 4 tomas perdidas así."""
+        VK_CONTROL, VK_V = 0x11, 0x56
+        seq = [(VK_CONTROL, 0), (VK_V, 0), (VK_V, _KEYEVENTF_KEYUP), (VK_CONTROL, _KEYEVENTF_KEYUP)]
+        arr = (_INPUT * len(seq))()
+        for i, (vk, flags) in enumerate(seq):
+            arr[i].type = _INPUT_KEYBOARD
+            arr[i].u.ki = _KEYBDINPUT(vk, 0, flags, 0, None)
+        sent = _user32.SendInput(len(seq), arr, ctypes.sizeof(_INPUT))
+        if sent != len(seq):
+            raise OSError(f"SendInput entregó {sent}/{len(seq)} eventos de Ctrl+V")
+
 else:  # pragma: no cover - la app es Windows-only, esto es para importar en CI
     def modifiers_down() -> bool:
         return False
@@ -77,6 +91,22 @@ else:  # pragma: no cover - la app es Windows-only, esto es para importar en CI
     def type_text(text: str, chunk_chars: int = 48) -> None:
         import pyautogui
         pyautogui.write(text)
+
+    def send_ctrl_v() -> None:
+        import pyautogui
+        pyautogui.hotkey("ctrl", "v")
+
+
+def _clipboard(op, *args, attempts: int = 5):
+    """pyperclip con reintentos: si otra app tiene el portapapeles abierto
+    en ese instante, OpenClipboard falla y la toma se perdía."""
+    for i in range(attempts):
+        try:
+            return op(*args)
+        except Exception:  # noqa: BLE001
+            if i == attempts - 1:
+                raise
+            time.sleep(0.05 * (i + 1))
 
 
 def wait_modifiers_released(timeout: float = 3.0, poll: float = 0.02,
@@ -95,24 +125,26 @@ def paste_text(text: str) -> None:
     """El camino viejo: portapapeles + Ctrl+V, restaurando lo que había."""
     if not text:
         return
-    import pyautogui
     import pyperclip
 
     # paste() puede fallar si el portapapeles tiene algo que no es texto (una
     # imagen copiada de un navegador). En ese caso no restauramos nada.
     original = None
     try:
-        original = pyperclip.paste()
+        original = _clipboard(pyperclip.paste)
     except Exception as exc:  # noqa: BLE001
         print(f"[Injector] No pude leer el portapapeles original: {exc}")
+    _clipboard(pyperclip.copy, text)
+    time.sleep(0.1)
     try:
-        pyperclip.copy(text)
-        time.sleep(0.1)
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(0.2)
-    finally:
-        if original is not None:
-            try:
-                pyperclip.copy(original)
-            except Exception:
-                pass
+        send_ctrl_v()
+    except Exception:
+        # El dictado queda en el portapapeles: Ctrl+V a mano lo recupera.
+        print("[Injector] No pude pegar; el texto quedó en el portapapeles.")
+        raise
+    time.sleep(0.2)
+    if original is not None:
+        try:
+            _clipboard(pyperclip.copy, original)
+        except Exception:  # noqa: BLE001
+            pass

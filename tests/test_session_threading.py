@@ -42,6 +42,7 @@ def _install_platform_stubs():
 
     sd.InputStream = InputStream
     sys.modules.setdefault("sounddevice", sd)
+    return sd
 
     keyboard = types.ModuleType("pynput.keyboard")
 
@@ -66,9 +67,13 @@ def _install_platform_stubs():
     sys.modules.setdefault("faster_whisper", fw)
 
 
-_install_platform_stubs()
+_SD_STUB = _install_platform_stubs()
 
 import streaming_prototype as sp  # noqa: E402
+
+# Si otro test ya importó el sounddevice real, el setdefault de arriba no lo
+# reemplaza y Session abriría el micrófono de verdad (le entra audio extra).
+sp.sd = _SD_STUB
 from streaming_core import SAMPLE_RATE  # noqa: E402
 
 

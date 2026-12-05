@@ -355,6 +355,15 @@ class NemotronEngine:
                  **_ignored):
         import sherpa_onnx
 
+        # MEDIDO 2026-12-05: con sherpa-onnx 1.13.2 el modelo CARGA bien pero la
+        # primera decodificación falla en un nodo Reshape y después tumba el
+        # proceso entero (access violation, no se puede atrapar). Mejor fallar
+        # acá, donde load_model cae a Moonshine.
+        ver = tuple(int(p) for p in sherpa_onnx.__version__.split(".")[:3] if p.isdigit())
+        if ver < (1, 13, 4):
+            raise RuntimeError(f"sherpa-onnx {sherpa_onnx.__version__} es viejo para "
+                               "Nemotron 3.5 (hace falta 1.13.4 o más)")
+
         ensure_model(progress_cb)
         self._lock = threading.Lock()
         print(f"[Nemotron] Cargando modelo ({num_threads} hilos)…")

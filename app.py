@@ -1,4 +1,5 @@
 import queue
+import re
 import sys
 import numpy as np
 import threading
@@ -9,7 +10,8 @@ from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu
 from PyQt6.QtCore import Qt, QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QCursor, QDesktopServices
 
-from audio_capture import AudioRecorder
+from audio_capture import AudioRecorder, MicError
+import audio_devices
 from segment_asr import SegmentASR
 import corrections
 import question_marks
@@ -128,14 +130,59 @@ class _HybridLive:
         return ""   # SegmentASR entrega todo por on_commit, igual que _SegmentLive
 
 
+def _migrate_microphone(config) -> bool:
+    """Config vieja con solo el índice del micrófono → guardarle el NOMBRE.
+
+    El índice se corre cada vez que Windows reenumera dispositivos (ver
+    audio_devices.py); el nombre no. Se toma el nombre de lo que hay HOY en
+    ese índice, con la lista de Windows recién leída. True si cambió algo."""
+    if config.get("microphone_name") or config.get("microphone", "default") in (None, "", "default"):
+        return False
+    try:
+        audio_devices.refresh()
+        res = audio_devices.resolve(audio_devices.pref_from_config(config))
+    except Exception as e:  # noqa: BLE001
+        print(f"[Audio] No pude migrar el micrófono guardado: {e}")
+        return False
+    if res.status != "legacy":
+        return False
+    if re.search(r"loop-?back|stereo mix|mezcla est", res.name, re.IGNORECASE):
+        # MEDIDO 2026-12-05: el índice 8 guardado ya apuntaba al "Loop-back 1
+        # (L)" de la EVO4. Adoptar ese nombre fijaría la falla para siempre.
+        print(f"[Audio] El índice guardado ahora es {res.label!r}, que no es un micrófono: "
+              "uso el predeterminado hasta que elijas uno en Configuración.")
+        config["microphone"] = "default"
+        return True
+    name = res.name
+    config["microphone_name"] = name
+    config["microphone_hostapi"] = res.hostapi
+    print(f"[Audio] Micrófono guardado por nombre: {name!r} ({res.hostapi}), antes índice {config.get('microphone')}.")
+    return True
+
+
 # --- Background Orchestrator ---
 class Orchestrator(QObject):
+    # Avisos para el usuario que tienen que verse aunque el globo no esté
+    # (micrófono que no abre o no manda señal). main() los manda a la bandeja.
+    notice = pyqtSignal(str)
+
+    # Si una toma tarda más que esto en cerrarse, se la da por perdida para que
+    # el atajo no quede ignorado para siempre (antes: había que reiniciar).
+    FINALIZE_TIMEOUT_S = 45.0
+    HOTKEY_POLL_S = 0.04
+
     def __init__(self, ui_widget):
         super().__init__()
         self.ui_widget = ui_widget
         self.config = load_config()
+        if _migrate_microphone(self.config):
+            from config_manager import save_config
+            save_config(self.config)
 
         self.is_recording = False
+        self._take_id = 0
+        self._last_notice = ("", 0.0)
+        self._hotkey_kick = threading.Event()
         # Mientras la toma anterior se está cerrando (decodificando la cola y
         # escribiendo), no se puede arrancar otra: compartirían la sesión en
         # vivo. La pulsación se ignora, igual que en streaming_prototype.
@@ -144,7 +191,7 @@ class Orchestrator(QObject):
         # los autorepeat del teclado mientras se mantiene no cuentan.
         self._hotkey_down = False
 
-        self.recorder = AudioRecorder()
+        self.recorder = AudioRecorder(on_problem=self._mic_problem)
         # Motores. `transcriber` (whisper) es el que comparte la ventana de
         # batch; si el motor activo es Moonshine queda en None y la ventana de
         # batch carga el suyo cuando lo necesita.
@@ -292,7 +339,13 @@ class Orchestrator(QObject):
 
     def _engine_ready(self) -> bool:
         if self._finalizing:
-            return False
+            # Una toma que no termina de cerrarse (decodificador o pegado
+            # colgados) dejaba el atajo ignorado hasta reiniciar la app.
+            stuck = time.perf_counter() - self._t_release
+            if stuck < self.FINALIZE_TIMEOUT_S:
+                return False
+            print(f"[Orchestrator] La toma anterior lleva {stuck:.0f}s cerrándose; la doy por perdida.")
+            self._finalizing = False
         if self.engine_name == "nemotron":
             return self.nemotron is not None
         if self.engine_name == "hibrido":
@@ -407,16 +460,24 @@ class Orchestrator(QObject):
         elif self.is_recording:
             self._stop_take()
 
+    def _mic_problem(self, msg):
+        """La grabadora no pudo usar el micrófono elegido (o no le llega señal).
+
+        Se ve en el globo mientras dura la toma y en la bandeja, porque con el
+        globo solo el aviso desaparece al soltar. La bandeja no repite el mismo
+        aviso más de una vez por minuto."""
+        if self.is_recording and not self._live_lines and not self._live_partial:
+            self.ui_widget.update_text_signal.emit("⚠ " + msg)
+        last_msg, last_t = self._last_notice
+        now = time.monotonic()
+        if msg != last_msg or now - last_t > 60:
+            self._last_notice = (msg, now)
+            self.notice.emit(msg)
+
     def _start_take(self):
         self._t_take = time.perf_counter()
         self._t_first_text = None
-        mic = self.config.get("microphone", "default")
-        try:
-            import sounddevice as sd
-            mic_name = sd.query_devices(None if mic == "default" else mic, "input")["name"]
-        except Exception:
-            mic_name = "?"
-        print(f"[Take] inicio (motor {self.engine_name}, modo {self.config.get('hotkey_mode', 'hold')}, mic {mic} = {mic_name!r})")
+        self._take_id += 1
         self.is_recording = True
         self._live_typing = self.config.get("hotkey_mode", "hold") == "toggle"
         self._live_lines = []
@@ -429,8 +490,16 @@ class Orchestrator(QObject):
         if duck_perc > 0:
             self.audio_ducker.duck(duck_perc)
 
-        mic = self.config.get("microphone", "default")
-        self.recorder.start_recording(device_id=mic)
+        pref = audio_devices.pref_from_config(self.config)
+        try:
+            self.recorder.start_recording(pref)
+        except MicError as e:
+            # La toma sigue "abierta" sin audio hasta que el usuario suelte:
+            # así el modo hold no reintenta en cada autorepetición de Ctrl.
+            print(f"[Take] inicio (motor {self.engine_name}) SIN micrófono: {e}")
+            self._mic_problem(str(e))
+            return
+        print(f"[Take] inicio (motor {self.engine_name}, modo {self.config.get('hotkey_mode', 'hold')}, mic {self.recorder.device_label!r})")
         self._start_live()
 
     def _stop_take(self):
@@ -451,7 +520,8 @@ class Orchestrator(QObject):
             lang = None
 
         # Run transcription in a background thread to prevent blocking the listener
-        threading.Thread(target=self._finish_take, args=(audio_data, lang), daemon=True).start()
+        threading.Thread(target=self._finish_take, args=(audio_data, lang, self._take_id),
+                         daemon=True).start()
 
     # --------------------------------------------------------------- toma --
 
@@ -587,8 +657,13 @@ class Orchestrator(QObject):
 
     def _finalize_live(self, audio_data, lang):
         """El texto de la toma, y cuánto de eso todavía no se escribió en vivo."""
-        if self._live is None:
-            if self.transcriber is None:
+        # Referencias locales: si esta toma se trabara y se la diera por
+        # perdida (ver _engine_ready), la siguiente reemplaza self._live; al
+        # destrabarse, esta no tiene que tocar la sesión nueva.
+        live, thread, stop = self._live, self._live_thread, self._live_stop
+        self._live = None
+        if live is None:
+            if self.transcriber is None or not len(audio_data):
                 return "", ""
             text = self.transcriber.transcribe(audio_data, language=lang)
             return text, text
@@ -596,18 +671,22 @@ class Orchestrator(QObject):
         # Esperar al hilo ANTES de tocar la sesión: puede estar en medio de una
         # decodificación y ni SegmentASR ni el stream de Moonshine son
         # thread-safe. No es tiempo perdido: es justo el trabajo adelantado.
-        self._live_stop.set()
-        if self._live_thread is not None:
-            self._live_thread.join()
+        stop.set()
+        if thread is not None:
+            thread.join(timeout=self.FINALIZE_TIMEOUT_S - 5)
+            if thread.is_alive():
+                # Tocar la sesión ahora sería pisar una decodificación en curso.
+                print("[Orchestrator] El hilo en vivo no termina; me quedo con lo que mostró.")
+                text = " ".join(self._live_lines + [self._live_partial]).strip()
+                return text, text
 
         # Lo que el hilo no llegó a consumir. Contado en muestras, así que no
         # puede haber ni un bloque repetido ni uno perdido.
         residual = audio_data[self._live_fed:]
         if len(residual):
-            self._live.insert_audio(residual)
-        text = self._live.finish()
-        pending = self._live.pending_text()
-        self._live = None
+            live.insert_audio(residual)
+        text = live.finish()
+        pending = live.pending_text()
         return text, pending
 
     def _save_take_audio(self, audio_data):
@@ -634,7 +713,7 @@ class Orchestrator(QObject):
         except Exception as e:  # noqa: BLE001 - el diagnóstico nunca rompe la toma
             print(f"[Take] no pude guardar el audio: {e}")
 
-    def _finish_take(self, audio_data, lang):
+    def _finish_take(self, audio_data, lang, take_id=None):
         text = ""   # lo lee el `finally` para dejar el globo corregible
         try:
             t0 = time.perf_counter()
@@ -671,12 +750,16 @@ class Orchestrator(QObject):
         except Exception as e:
             print(f"[Orchestrator] Error during transcription/injection: {e}")
         finally:
-            self._finalizing = False
-            # El globo no se desvanece todavía: queda unos segundos mostrando
-            # lo que entendió, para poder señalarle una palabra mal. Si no hay
-            # texto, "correctable" se comporta como "ready" y se va igual.
-            self.ui_widget.update_text_signal.emit(text)
-            self.ui_widget.update_ui_signal.emit("correctable")
+            # Una toma que se dio por perdida y se destrabó tarde no toca el
+            # estado ni el globo de la que está en curso.
+            if take_id is None or take_id == self._take_id:
+                self._finalizing = False
+                # El globo no se desvanece todavía: queda unos segundos
+                # mostrando lo que entendió, para poder señalarle una palabra
+                # mal. Sin texto se va: lo que quede en el globo puede ser un
+                # aviso del micrófono, y eso no se corrige.
+                self.ui_widget.update_text_signal.emit(text)
+                self.ui_widget.update_ui_signal.emit("correctable" if text else "ready")
 
     # ----------------------------------------------------------- inyección --
 
@@ -711,17 +794,41 @@ class Orchestrator(QObject):
 
     # ---------------------------------------------------------------- loop --
 
+    # El hook de teclado de pynput llama a on_press/on_release desde el MISMO
+    # hilo que atiende el hook de Windows. Antes ahí adentro se abría el
+    # micrófono (MEDIDO con la EVO4 por MME: hasta ~690 ms en frío) y se bajaba el volumen
+    # por COM: mientras tanto el teclado de todo el sistema esperaba, y Windows
+    # saca sin avisar un hook que tarda demasiado → el atajo moría hasta
+    # reiniciar. Ahora el hook solo despierta a _hotkey_loop, que hace el
+    # trabajo en su hilo y además mira el teclado cada 40 ms por su cuenta:
+    # si Windows quitara el hook igual, el atajo sigue andando.
+
     def on_press(self, key):
-        try:
-            self.check_state()
-        except Exception as e:
-            print(f"Error in on_press: {e}")
+        self._hotkey_kick.set()
 
     def on_release(self, key):
-        try:
-            self.check_state()
-        except Exception as e:
-            print(f"Error in on_release: {e}")
+        self._hotkey_kick.set()
+
+    def _hotkey_loop(self):
+        while True:
+            self._hotkey_kick.wait(self.HOTKEY_POLL_S)
+            self._hotkey_kick.clear()
+            try:
+                self.check_state()
+            except Exception as e:  # noqa: BLE001 - el atajo no puede morir
+                print(f"[Hotkey] Error: {e}")
+                time.sleep(0.2)
+
+    def _listen_keyboard(self):
+        """El listener de pynput, relanzado si alguna vez termina."""
+        while True:
+            try:
+                with keyboard.Listener(on_press=self.on_press, on_release=self.on_release) as listener:
+                    listener.join()
+                print("[Hotkey] El listener de teclado terminó; lo relanzo.")
+            except Exception as e:  # noqa: BLE001
+                print(f"[Hotkey] El listener de teclado falló ({e}); lo relanzo.")
+            time.sleep(1.0)
 
     def start_keep_alive(self):
         """Periodically hits the model with silence so Windows doesn't page it out of RAM."""
@@ -741,8 +848,8 @@ class Orchestrator(QObject):
         self.start_keep_alive()
         mode = self.config.get("hotkey_mode", "hold")
         print(f"[Orchestrator] Ready ({self.engine_name}, hotkey {mode}). Ctrl+Windows para dictar.")
-        with keyboard.Listener(on_press=self.on_press, on_release=self.on_release) as listener:
-            listener.join()
+        threading.Thread(target=self._hotkey_loop, daemon=True, name="hotkey").start()
+        self._listen_keyboard()
 
 def _install_crash_diagnostics():
     """Que un crash deje rastro en el log en vez de desaparecer.
@@ -941,6 +1048,8 @@ if __name__ == '__main__':
 
     tray_icon.activated.connect(on_tray_activated)
     tray_icon.messageClicked.connect(abrir_novedad)
+    orchestrator.notice.connect(lambda msg: tray_icon.showMessage(
+        "OpenWhisper · micrófono", msg, QSystemTrayIcon.MessageIcon.Warning, 8000))
     tray_icon.show()
 
     # Un minuto después de arrancar, para no competir con la carga del modelo.

@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QPlainTextEdit, QSpinBox, QFrame, QListWidget, QListWidgetItem,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
-import sounddevice as sd
+import audio_devices
 
 from config_manager import load_config, save_config
 from system_info import physical_core_count, logical_core_count, resolve_cpu_threads
@@ -37,8 +37,7 @@ class SettingsWindow(QWidget):
         layout.addWidget(subtitle)
 
         # --- Micrófono ---
-        self.mic_combo = QComboBox()
-        self.populate_microphones()
+        self.mic_combo = QComboBox()        # se llena en showEvent
         layout.addLayout(self._labeled_row("Micrófono", self.mic_combo))
 
         # --- Idioma ---
@@ -203,10 +202,6 @@ class SettingsWindow(QWidget):
 
         self.setStyleSheet(WINDOW_QSS)
 
-    def showEvent(self, event):
-        super().showEvent(event)
-        apply_windows_dark_titlebar(self)
-
     # ----- helpers -----
 
     def _update_threads_hint(self):
@@ -229,26 +224,42 @@ class SettingsWindow(QWidget):
         return row
 
     def populate_microphones(self):
+        """Arma la lista con lo que está conectado AHORA.
+
+        Se rearma cada vez que se abre la ventana: antes se armaba una sola vez
+        al arrancar la app, y si después se conectaba un pedal o unos
+        auriculares, se elegía de una lista con índices viejos. Cada opción
+        lleva el NOMBRE y la API (ver audio_devices.py), no el índice."""
+        self.mic_combo.clear()
+        self.mic_combo.addItem("Predeterminado del sistema", userData="default")
         try:
-            devices = sd.query_devices()
-            self.mic_combo.addItem("Predeterminado del sistema", userData="default")
-            for i, dev in enumerate(devices):
-                if dev['max_input_channels'] > 0:
-                    name = f"{dev['name']} (API: {sd.query_hostapis(dev['hostapi'])['name']})"
-                    self.mic_combo.addItem(name, userData=i)
-            current_mic = self.config.get("microphone", "default")
-            if current_mic == "default":
-                self.mic_combo.setCurrentIndex(0)
-            else:
-                try:
-                    idx = self.mic_combo.findData(int(current_mic))
-                    if idx >= 0:
-                        self.mic_combo.setCurrentIndex(idx)
-                except (ValueError, TypeError):
-                    pass
-        except Exception as e:
+            audio_devices.refresh()
+            devices = audio_devices.list_inputs()
+        except Exception as e:  # noqa: BLE001
             print(f"Error enumerating audio devices: {e}")
             self.mic_combo.addItem("Error detectando micrófonos", userData="default")
+            return
+        for dev in devices:
+            self.mic_combo.addItem(f"{dev.name} (API: {dev.hostapi})",
+                                   userData={"name": dev.name, "hostapi": dev.hostapi,
+                                             "index": dev.index})
+
+        pref = audio_devices.pref_from_config(self.config)
+        if pref == "default":
+            self.mic_combo.setCurrentIndex(0)
+            return
+        res = audio_devices.resolve(pref, devices)
+        for i in range(1, self.mic_combo.count()):
+            data = self.mic_combo.itemData(i)
+            if res.index is not None and res.name == data["name"] and res.hostapi == data["hostapi"]:
+                self.mic_combo.setCurrentIndex(i)
+                return
+        # El elegido no está conectado: se muestra igual, para que guardar
+        # otra opción no lo borre sin que el usuario se entere.
+        if isinstance(pref, dict):
+            self.mic_combo.addItem(f"{pref['name']} (API: {pref['hostapi']}) — no conectado",
+                                   userData=pref)
+            self.mic_combo.setCurrentIndex(self.mic_combo.count() - 1)
 
     def _reload_corrections(self):
         self.corr_list.clear()
@@ -274,12 +285,25 @@ class SettingsWindow(QWidget):
         self.settings_saved.emit(self.config)
 
     def showEvent(self, event):
-        # Pudo haber corregido palabras desde la última vez que abrió esto.
+        # Pudo haber corregido palabras, o conectado/desconectado micrófonos,
+        # desde la última vez que abrió esto.
         self._reload_corrections()
+        self.populate_microphones()
         super().showEvent(event)
+        apply_windows_dark_titlebar(self)
 
     def save_settings(self):
-        self.config["microphone"] = self.mic_combo.currentData()
+        mic = self.mic_combo.currentData()
+        if isinstance(mic, dict):
+            # El índice queda solo para que un .exe viejo con esta config siga
+            # andando; el código actual usa el nombre (pref_from_config).
+            self.config["microphone"] = mic.get("index", "default")
+            self.config["microphone_name"] = mic["name"]
+            self.config["microphone_hostapi"] = mic["hostapi"]
+        else:
+            self.config["microphone"] = "default"
+            self.config["microphone_name"] = None
+            self.config["microphone_hostapi"] = None
         self.config["language"] = self.lang_combo.currentData()
         self.config["model_size"] = self.model_combo.currentText()
         self.config["engine"] = self.engine_combo.currentData()
