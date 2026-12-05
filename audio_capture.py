@@ -81,7 +81,20 @@ class AudioRecorder:
     # (se desconectó el USB en medio de la toma).
     STALL_AFTER_S = 1.2
 
-    def __init__(self, sample_rate=16000, highpass_hz=100.0, on_problem=None):
+    # MICRÓFONO TIBIO. Abrir el stream recién al apretar el atajo tarda (MEDIDO
+    # con la EVO4 por MME: 0,1 s, y hasta 0,7 s en frío) y lo que se dice en ese
+    # instante se pierde. Por eso, después de cada toma, el stream queda
+    # abierto `keep_open_s` segundos guardando siempre los últimos PREROLL_S: al
+    # apretar, ese audio entra al principio de la toma y no hay que abrir nada.
+    # La contra es el indicador de "micrófono en uso" de Windows mientras dura;
+    # 0 vuelve al comportamiento de antes (abrir y cerrar en cada toma).
+    PREROLL_S = 0.3
+    # Un stream tibio cuyo último bloque es más viejo que esto no se reusa.
+    REUSE_MAX_AGE_S = 0.5
+    JANITOR_PERIOD_S = 0.5
+
+    def __init__(self, sample_rate=16000, highpass_hz=100.0, on_problem=None,
+                 on_status=None, keep_open_s=0.0):
         self.sample_rate = sample_rate
         # Ver HighPass. 0/None lo desactiva.
         self._hp = HighPass(highpass_hz, sample_rate) if highpass_hz else None
@@ -89,20 +102,33 @@ class AudioRecorder:
         self.is_recording = False
         self.audio_data = []
         self.stream = None
-        # Avisos para el usuario (callable(str)). Los pone el orquestador.
+        # Avisos para el usuario (callable(str)) y estado del micrófono
+        # (callable(estado, detalle), estado ∈ ok | fallback | none). Los pone
+        # el orquestador.
         self.on_problem = on_problem
+        self.on_status = on_status
+        self.keep_open_s = float(keep_open_s or 0.0)
         # Qué se abrió de verdad en esta toma, para el log.
         self.device_label = "?"
         self._pref = "default"
+        self._stream_pref = None        # con qué preferencia se abrió el stream actual
+        self._stream_sig = None         # lista de Windows cuando se abrió
+        self._idle_since = 0.0
 
-        # Abrir/cerrar el stream: lo hacen stop_recording y el vigilante, que
-        # puede estar reabriéndolo justo cuando el usuario suelta.
+        # Abrir/cerrar el stream: lo hacen start/stop, el vigilante (que puede
+        # estar reabriéndolo justo cuando el usuario suelta) y el conserje.
         self._stream_lock = threading.Lock()
+        # Cambiar entre "pre-roll" y "grabando" de forma atómica respecto del
+        # callback: sin esto un bloque podría ir a los dos lados o a ninguno.
+        self._cb_lock = threading.Lock()
         self._take = 0              # cambia en cada start/stop: frena al vigilante viejo
         self._opened_at = 0.0
         self._last_cb = 0.0
-        self._cb_frames = 0
+        self._frames_total = 0      # desde que se abrió el stream
         self._heard_signal = False
+        self._preroll = deque()
+        self._preroll_frames = 0
+        self._janitor = None
 
         # Recent RMS values for the UI waveform. Updated from the audio
         # callback (PortAudio thread), read from the Qt UI thread, so it
@@ -116,23 +142,32 @@ class AudioRecorder:
         # audio_data en otro orden que el que se habló.
         self._drain_lock = threading.Lock()
 
+    def _filtered(self, raw):
+        if self._hp is None:
+            return raw.astype(np.float32)
+        return self._hp.process(raw[:, 0].astype(np.float32)).reshape(-1, 1)
+
     def _callback(self, indata, frames, time_info, status):
         """Called by sounddevice for each audio block (PortAudio thread)."""
         if status:
             print(f"Audio status: {status}")
-        if not self.is_recording:
-            return
-
         self._last_cb = time.monotonic()
-        self._cb_frames += frames
+        self._frames_total += frames
         if not self._heard_signal and float(np.max(np.abs(indata))) > self.DEAD_PEAK:
             self._heard_signal = True
 
-        chunk = indata.copy()
-        if self._hp is not None:
-            flat = self._hp.process(chunk[:, 0].astype(np.float32))
-            chunk = flat.reshape(-1, 1).astype(np.float32)
-        self.q.put(chunk)
+        with self._cb_lock:
+            if not self.is_recording:
+                # Tibio: guardar solo la cola, sin filtrar (el filtro corre
+                # recién si la toma empieza, ver start_recording).
+                self._preroll.append(indata.copy())
+                self._preroll_frames += frames
+                limit = int(self.PREROLL_S * self.sample_rate)
+                while self._preroll and self._preroll_frames - len(self._preroll[0]) >= limit:
+                    self._preroll_frames -= len(self._preroll.popleft())
+                return
+            chunk = self._filtered(indata.copy())
+            self.q.put(chunk)
 
         # Compute RMS for the waveform overlay. Cheap (one mean+sqrt per block).
         rms = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
@@ -168,6 +203,13 @@ class AudioRecorder:
             except Exception:  # noqa: BLE001 - un aviso nunca rompe la toma
                 pass
 
+    def _status(self, state, detail):
+        if self.on_status is not None:
+            try:
+                self.on_status(state, detail)
+            except Exception:  # noqa: BLE001
+                pass
+
     def _open(self, res):
         """Abre y arranca el stream sobre `res` (un audio_devices.Resolved)."""
         extra = None
@@ -175,6 +217,9 @@ class AudioRecorder:
             # WASAPI compartido solo acepta la frecuencia nativa del
             # dispositivo (44,1/48 kHz) salvo que se le pida convertir.
             extra = sd.WasapiSettings(auto_convert=True)
+        self._opened_at = self._last_cb = time.monotonic()
+        self._frames_total = 0
+        self._heard_signal = False
         with audio_devices.PA_LOCK:
             stream = sd.InputStream(
                 samplerate=self.sample_rate,
@@ -189,15 +234,17 @@ class AudioRecorder:
             except Exception:
                 stream.close()
                 raise
+            # Dentro del lock: si no, un refresh() de otro hilo podría
+            # reinicializar PortAudio entre el start y este aviso.
+            audio_devices.set_busy(True)
         self.stream = stream
-        audio_devices.set_busy(True)
         self.device_label = res.label
-        self._opened_at = self._last_cb = time.monotonic()
-        self._cb_frames = 0
-        self._heard_signal = False
+        self._stream_sig = audio_devices.windows_input_signature()
 
-    def _close(self):
+    def _close(self, why=None):
         if self.stream is not None:
+            if why:
+                print(f"[AudioRecorder] Cierro el micrófono: {why}.")
             try:
                 self.stream.stop()
                 self.stream.close()
@@ -205,6 +252,10 @@ class AudioRecorder:
                 print(f"[AudioRecorder] Error closing stream: {e}")
             finally:
                 self.stream = None
+        self._stream_pref = None
+        with self._cb_lock:
+            self._preroll.clear()
+            self._preroll_frames = 0
         audio_devices.set_busy(False)
 
     def _open_best(self, force_refresh=False):
@@ -215,63 +266,99 @@ class AudioRecorder:
         res = None
         for force in ((True,) if force_refresh else (False, True)):
             try:
-                audio_devices.refresh(force=force)
-                res = audio_devices.resolve(self._pref)
-                self._open(res)
+                # Atómico: que nadie reinicialice PortAudio entre resolver el
+                # índice y abrirlo (lo hace la revisión del ícono, cada 3 s).
+                with audio_devices.PA_LOCK:
+                    audio_devices.refresh(force=force)
+                    res = audio_devices.resolve(self._pref)
+                    self._open(res)
             except Exception as e:  # noqa: BLE001
                 errors.append(f"{res.label if res else '?'}: {e}")
                 continue
+            self._stream_pref = self._pref
             if res.status == "missing":
-                self._problem(f"No encuentro el micrófono «{res.wanted}». Uso {res.label}.")
-            elif res.status == "renamed":
-                print(f"[AudioRecorder] «{res.wanted}» ahora se llama {res.label}.")
+                msg = f"No encuentro el micrófono «{res.wanted}». Uso {res.label}."
+                self._problem(msg)
+                self._status("fallback", msg)
+            else:
+                if res.status == "renamed":
+                    print(f"[AudioRecorder] «{res.wanted}» ahora se llama {res.label}.")
+                self._status("ok", res.label)
             return res
 
         if res is not None and res.index is not None:
             try:
-                fallback = audio_devices.resolve("default")
-                self._open(fallback)
-                self._problem(f"No pude abrir {res.label}. Uso {fallback.label}.")
+                with audio_devices.PA_LOCK:
+                    fallback = audio_devices.resolve("default")
+                    self._open(fallback)
+                self._stream_pref = self._pref
+                msg = f"No pude abrir {res.label}. Uso {fallback.label}."
+                self._problem(msg)
+                self._status("fallback", msg)
                 return fallback
             except Exception as e:  # noqa: BLE001
                 errors.append(f"predeterminado: {e}")
         print(f"[AudioRecorder] No pude abrir ningún micrófono: {' | '.join(errors)}")
+        self._status("none", "No pude abrir ningún micrófono.")
         raise MicError("No pude abrir el micrófono. ¿Está conectado?")
+
+    def _warm_reusable(self) -> bool:
+        """¿El stream que quedó abierto sirve para esta toma?"""
+        if self.stream is None or self._stream_pref != self._pref:
+            return False
+        if time.monotonic() - self._last_cb > self.REUSE_MAX_AGE_S:
+            return False
+        if self._stream_sig != audio_devices.windows_input_signature():
+            return False
+        silent_long = self._frames_total >= self.SILENT_AFTER_S * self.sample_rate
+        return self._heard_signal or not silent_long
 
     def start_recording(self, device=None):
         """Empieza a grabar. `device` es la preferencia del usuario: lo que
         devuelve audio_devices.pref_from_config (nombre + API), un índice de una
         config vieja, o "default"/None. Levanta MicError si no hay forma."""
-        print(f"[AudioRecorder] Starting recording ({device})...")
-        self.audio_data = []
-        if self._hp is not None:
-            self._hp.reset()
-
-        while not self.q.empty():
-            self.q.get()
+        self._pref = device if device is not None else "default"
         with self._levels_lock:
             self._levels.clear()
 
-        self._pref = device if device is not None else "default"
         with self._stream_lock:
             self._take += 1
             take = self._take
-            self._close()                 # por si quedó uno de una toma rota
-            self.is_recording = True
-            try:
-                self._open_best()
-            except Exception:
-                self.is_recording = False
-                raise
+            reuse = self._warm_reusable()
+            if not reuse:
+                self._close()             # tibio que no sirve, o uno de una toma rota
+            with self._cb_lock:
+                with self._drain_lock:
+                    self.audio_data = []
+                    while not self.q.empty():
+                        self.q.get()
+                if self._hp is not None:
+                    self._hp.reset()
+                if reuse and self._preroll:
+                    self.q.put(self._filtered(np.concatenate(self._preroll)))
+                self._preroll.clear()
+                self._preroll_frames = 0
+                self.is_recording = True
+            if reuse:
+                print(f"[AudioRecorder] Grabando con el micrófono ya abierto: {self.device_label}")
+            else:
+                print(f"[AudioRecorder] Starting recording ({device})...")
+                try:
+                    self._open_best()
+                except Exception:
+                    with self._cb_lock:
+                        self.is_recording = False
+                    raise
         threading.Thread(target=self._watch, args=(take,), daemon=True,
                          name="mic-watchdog").start()
+        self._ensure_janitor()
 
     def _watch(self, take):
         """Mientras dura la toma, revisa que el stream mande audio de verdad.
 
-        Si en los primeros instantes solo llegan ceros exactos, o si dejan de
-        llegar bloques, reabre el micrófono UNA vez con la lista de Windows
-        recién leída. Es lo que antes había que hacer a mano reiniciando la app.
+        Si solo llega silencio digital, o si dejan de llegar bloques, reabre
+        el micrófono UNA vez con la lista de Windows recién leída. Es lo que
+        antes había que hacer a mano reiniciando la app.
         """
         retried = False
         while True:
@@ -280,14 +367,16 @@ class AudioRecorder:
                 return
             now = time.monotonic()
             frames_needed = int(self.SILENT_AFTER_S * self.sample_rate)
-            silent = self._cb_frames >= frames_needed and not self._heard_signal
+            silent = self._frames_total >= frames_needed and not self._heard_signal
             stalled = now - self._last_cb > self.STALL_AFTER_S
             if not (silent or stalled):
                 continue
             what = "solo manda silencio" if silent else "dejó de mandar audio"
             if retried:
-                self._problem(f"El micrófono {self.device_label} {what}. "
-                              "Revisá que esté conectado y no esté muteado.")
+                msg = (f"El micrófono {self.device_label} {what}. "
+                       "Revisá que esté conectado y no esté muteado.")
+                self._problem(msg)
+                self._status("fallback", msg)
                 return
             retried = True
             print(f"[AudioRecorder] {self.device_label} {what}; lo reabro.")
@@ -302,13 +391,38 @@ class AudioRecorder:
                     return
             print(f"[AudioRecorder] Reabierto: {self.device_label}")
 
+    def _ensure_janitor(self):
+        if self._janitor is None or not self._janitor.is_alive():
+            self._janitor = threading.Thread(target=self._janitor_loop, daemon=True,
+                                             name="mic-janitor")
+            self._janitor.start()
+
+    def _janitor_loop(self):
+        """Cierra el micrófono tibio cuando ya no conviene tenerlo abierto."""
+        while True:
+            time.sleep(self.JANITOR_PERIOD_S)
+            with self._stream_lock:
+                if self.stream is None or self.is_recording:
+                    continue
+                now = time.monotonic()
+                if now - self._idle_since > self.keep_open_s:
+                    self._close(f"{self.keep_open_s:.0f}s sin dictar")
+                elif now - self._last_cb > self.STALL_AFTER_S:
+                    self._close("dejó de mandar audio")
+                elif self._stream_sig != audio_devices.windows_input_signature():
+                    # Que la próxima toma lo busque de nuevo por nombre, y que
+                    # Configuración pueda leer la lista nueva.
+                    self._close("Windows cambió la lista de micrófonos")
+
     def stop_recording(self) -> np.ndarray:
         print("[AudioRecorder] Stopping recording...")
-        self.is_recording = False
-
         with self._stream_lock:
             self._take += 1               # el vigilante de esta toma se va
-            self._close()
+            with self._cb_lock:
+                self.is_recording = False
+            self._idle_since = time.monotonic()
+            if self.keep_open_s <= 0:
+                self._close()
 
         with self._drain_lock:
             while not self.q.empty():
@@ -318,6 +432,19 @@ class AudioRecorder:
             return np.concatenate(self.audio_data, axis=0).flatten()
 
         return np.array([], dtype=np.float32)
+
+    def release_if_idle(self, why=None):
+        """Cerrar el micrófono tibio, pero nunca en medio de una toma."""
+        with self._stream_lock:
+            if not self.is_recording:
+                self._close(why)
+
+    def close(self):
+        """Cerrar el micrófono ya, esté tibio o no (salir de la app)."""
+        with self._stream_lock:
+            with self._cb_lock:
+                self.is_recording = False
+            self._close()
 
     def get_latest_level(self) -> float:
         """

@@ -1,6 +1,15 @@
+import sys
+
+# Lo que el usuario lanza es el SUPERVISOR: abre la app como proceso hijo y la
+# vuelve a abrir si se cae (ver supervisor.py). Va antes de cualquier otro
+# import para que ese proceso no cargue Qt ni modelos. `--no-supervisor`
+# corre la app directo, para desarrollo.
+if __name__ == "__main__" and not ({"--worker", "--no-supervisor"} & set(sys.argv[1:])):
+    import supervisor
+    sys.exit(supervisor.run(globals().get("__file__") or sys.argv[0]))
+
 import queue
 import re
-import sys
 import numpy as np
 import threading
 import time
@@ -25,12 +34,20 @@ from batch_window import BatchTranscriptionWindow
 from text_injector import paste_text, type_text, wait_modifiers_released
 import app_log
 
-def create_tray_icon_pixmap():
+# Color del ícono de la bandeja según el micrófono (ver Orchestrator.mic_status):
+# rojo = el elegido anda; ámbar = se usa otro (el elegido no está o no manda
+# señal); gris = no hay micrófono. Así se ve ANTES de dictar, no después.
+TRAY_COLORS = {"ok": QColor("red"), "fallback": QColor(255, 176, 32), "none": QColor(128, 128, 136)}
+
+
+def create_tray_icon_pixmap(state="ok"):
     """Create a simple dynamic icon for the system tray if no .ico file exists."""
     pixmap = QPixmap(32, 32)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    painter.setBrush(QColor("red"))
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(TRAY_COLORS.get(state, TRAY_COLORS["ok"]))
     painter.drawEllipse(4, 4, 24, 24)
     painter.end()
     return QIcon(pixmap)
@@ -165,6 +182,10 @@ class Orchestrator(QObject):
     # Avisos para el usuario que tienen que verse aunque el globo no esté
     # (micrófono que no abre o no manda señal). main() los manda a la bandeja.
     notice = pyqtSignal(str)
+    # Estado del micrófono para el ícono de la bandeja: (ok | fallback | none,
+    # detalle). Ver _on_mic_status y _mic_status_loop.
+    mic_status = pyqtSignal(str, str)
+    MIC_STATUS_PERIOD_S = 3.0
 
     # Si una toma tarda más que esto en cerrarse, se la da por perdida para que
     # el atajo no quede ignorado para siempre (antes: había que reiniciar).
@@ -191,7 +212,10 @@ class Orchestrator(QObject):
         # los autorepeat del teclado mientras se mantiene no cuentan.
         self._hotkey_down = False
 
-        self.recorder = AudioRecorder(on_problem=self._mic_problem)
+        self._mic_state = None
+        self.recorder = AudioRecorder(on_problem=self._mic_problem,
+                                      on_status=self._on_mic_status,
+                                      keep_open_s=self._keep_open_s(self.config))
         # Motores. `transcriber` (whisper) es el que comparte la ventana de
         # batch; si el motor activo es Moonshine queda en None y la ventana de
         # batch carga el suyo cuando lo necesita.
@@ -368,6 +392,13 @@ class Orchestrator(QObject):
         self.config = dict(new_config)
         new_config = self.config
 
+        self.recorder.keep_open_s = self._keep_open_s(new_config)
+        if audio_devices.pref_from_config(new_config) != audio_devices.pref_from_config(old):
+            # El tibio es del micrófono anterior: que la próxima toma (y el
+            # ícono) usen el nuevo.
+            self.recorder.release_if_idle("cambiaste de micrófono")
+            self._mic_state = None
+
         needs_reload = (
             new_config.get("engine", "moonshine") != old.get("engine", "moonshine") or
             new_config.get("model_size") != old.get("model_size") or
@@ -473,6 +504,45 @@ class Orchestrator(QObject):
         if msg != last_msg or now - last_t > 60:
             self._last_notice = (msg, now)
             self.notice.emit(msg)
+
+    @staticmethod
+    def _keep_open_s(config) -> float:
+        try:
+            return max(0.0, float(config.get("mic_keep_open_min", 5)) * 60.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _on_mic_status(self, state, detail):
+        """Estado del micrófono → ícono de la bandeja. Solo cuando cambia."""
+        if (state, detail) != self._mic_state:
+            self._mic_state = (state, detail)
+            if state != "ok":
+                print(f"[Audio] Estado del micrófono: {state} — {detail}")
+            self.mic_status.emit(state, detail)
+
+    def _check_mic(self):
+        """¿El micrófono elegido está conectado? Sin abrirlo.
+
+        Solo con el micrófono cerrado: abierto, el estado lo da la grabadora
+        al abrirlo (y PortAudio no se puede refrescar con un stream vivo)."""
+        if self.is_recording or self.recorder.stream is not None:
+            return
+        audio_devices.refresh()
+        res = audio_devices.resolve(audio_devices.pref_from_config(self.config))
+        if res.status == "missing":
+            self._on_mic_status("fallback", f"No está conectado «{res.wanted}». Uso {res.label}.")
+        elif res.index is None and audio_devices.default_input() is None:
+            self._on_mic_status("none", "No hay ningún micrófono conectado.")
+        else:
+            self._on_mic_status("ok", res.label)
+
+    def _mic_status_loop(self):
+        while True:
+            try:
+                self._check_mic()
+            except Exception as e:  # noqa: BLE001 - es solo el ícono
+                print(f"[Audio] No pude revisar el micrófono: {e}")
+            time.sleep(self.MIC_STATUS_PERIOD_S)
 
     def _start_take(self):
         self._t_take = time.perf_counter()
@@ -849,6 +919,7 @@ class Orchestrator(QObject):
         mode = self.config.get("hotkey_mode", "hold")
         print(f"[Orchestrator] Ready ({self.engine_name}, hotkey {mode}). Ctrl+Windows para dictar.")
         threading.Thread(target=self._hotkey_loop, daemon=True, name="hotkey").start()
+        threading.Thread(target=self._mic_status_loop, daemon=True, name="mic-status").start()
         self._listen_keyboard()
 
 def _install_crash_diagnostics():
@@ -1038,7 +1109,16 @@ if __name__ == '__main__':
     quit_action.triggered.connect(app.quit)
 
     tray_icon.setContextMenu(tray_menu)
-    tray_icon.setToolTip("OpenWhisper — Ctrl+Win para dictar · doble clic: transcribir archivo · clic derecho: menú")
+    TRAY_TIP = "OpenWhisper — Ctrl+Win para dictar · doble clic: transcribir archivo · clic derecho: menú"
+    tray_icon.setToolTip(TRAY_TIP)
+
+    def mostrar_estado_mic(state, detail):
+        tray_icon.setIcon(create_tray_icon_pixmap(state))
+        prefix = "Micrófono: " if state == "ok" else "⚠ "
+        tray_icon.setToolTip(f"{TRAY_TIP}\n{prefix}{detail}")
+
+    orchestrator.mic_status.connect(mostrar_estado_mic)
+    app.aboutToQuit.connect(orchestrator.recorder.close)
 
     def on_tray_activated(reason):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
@@ -1051,6 +1131,13 @@ if __name__ == '__main__':
     orchestrator.notice.connect(lambda msg: tray_icon.showMessage(
         "OpenWhisper · micrófono", msg, QSystemTrayIcon.MessageIcon.Warning, 8000))
     tray_icon.show()
+
+    if "--restarted" in sys.argv[1:]:
+        # Lo puso supervisor.py: la instancia anterior se cayó.
+        print("[inicio] Reabierta por el supervisor después de un cierre inesperado.")
+        tray_icon.showMessage("OpenWhisper", "Se cerró por un error y se volvió a abrir sola. "
+                              "Ya podés seguir dictando.",
+                              QSystemTrayIcon.MessageIcon.Warning, 8000)
 
     # Un minuto después de arrancar, para no competir con la carga del modelo.
     # update_check decide si ya pasó una semana desde la última revisión.

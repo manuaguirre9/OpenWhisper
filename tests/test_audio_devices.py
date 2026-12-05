@@ -205,3 +205,80 @@ def test_nothing_opens_raises_mic_error(monkeypatch):
         rec.start_recording({"name": "X", "hostapi": "MME"})
     assert rec.is_recording is False
     assert len(rec.stop_recording()) == 0    # soltar después no rompe
+
+
+# ------------------------------------------------------- micrófono tibio --
+
+def _warm_recorder(monkeypatch, keep_open_s, sig=None):
+    import audio_capture
+
+    _FakeStream.opened = []
+    sig = sig if sig is not None else {"v": ("EVO4",)}
+    monkeypatch.setattr(audio_capture.sd, "InputStream", _FakeStream)
+    monkeypatch.setattr(ad, "refresh", lambda force=False: True)
+    monkeypatch.setattr(ad, "resolve", lambda pref, devices=None: ad.Resolved(8, "Mic | Line 2"))
+    monkeypatch.setattr(ad, "windows_input_signature", lambda: sig["v"])
+    rec = audio_capture.AudioRecorder(highpass_hz=None, keep_open_s=keep_open_s)
+    rec.JANITOR_PERIOD_S = 0.05
+    return rec, sig
+
+
+def _wait(cond, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while not cond() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return cond()
+
+
+def test_warm_stream_is_reused_and_brings_the_preroll(monkeypatch):
+    rec, _ = _warm_recorder(monkeypatch, keep_open_s=10)
+    pref = {"name": "Mic | Line 2", "hostapi": "MME"}
+    rec.start_recording(pref)
+    time.sleep(0.1)
+    rec.stop_recording()
+    time.sleep(0.5)                       # tibio: junta pre-roll
+    rec.start_recording(pref)
+    audio = rec.stop_recording()          # casi sin grabar: lo que hay es el pre-roll
+
+    assert _FakeStream.opened == [8]      # se abrió una sola vez
+    assert len(audio) >= int(rec.PREROLL_S * 16000) - 160
+    assert len(audio) < int(rec.PREROLL_S * 16000) + 16000 * 0.2
+    rec.close()
+    assert rec.stream is None
+
+
+def test_keep_open_zero_closes_like_before(monkeypatch):
+    rec, _ = _warm_recorder(monkeypatch, keep_open_s=0)
+    rec.start_recording("default")
+    rec.stop_recording()
+    assert rec.stream is None
+
+
+def test_warm_stream_closes_after_idle(monkeypatch):
+    rec, _ = _warm_recorder(monkeypatch, keep_open_s=0.2)
+    rec.start_recording("default")
+    rec.stop_recording()
+    assert rec.stream is not None
+    assert _wait(lambda: rec.stream is None)
+
+
+def test_warm_stream_closes_when_windows_list_changes(monkeypatch):
+    rec, sig = _warm_recorder(monkeypatch, keep_open_s=60)
+    rec.start_recording("default")
+    rec.stop_recording()
+    sig["v"] = ("EVO4", "UltraRig")       # se conectó un pedal
+    assert _wait(lambda: rec.stream is None)
+    rec.start_recording("default")        # la toma siguiente abre de nuevo
+    rec.stop_recording()
+    rec.close()
+    assert _FakeStream.opened == [8, 8]
+
+
+def test_warm_stream_not_reused_for_another_microphone(monkeypatch):
+    rec, _ = _warm_recorder(monkeypatch, keep_open_s=60)
+    rec.start_recording({"name": "A", "hostapi": "MME"})
+    rec.stop_recording()
+    rec.start_recording({"name": "B", "hostapi": "MME"})
+    rec.stop_recording()
+    rec.close()
+    assert _FakeStream.opened == [8, 8]

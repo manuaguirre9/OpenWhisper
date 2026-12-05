@@ -19,6 +19,11 @@ DEFAULT_CONFIG = {
     # audio_devices.py. None = predeterminado del sistema.
     "microphone_name": None,
     "microphone_hostapi": None,
+    # Minutos que el micrófono queda abierto después de dictar, guardando el
+    # último instante para que la próxima toma no pierda el arranque ni espere
+    # a que abra. Windows muestra el indicador de micrófono mientras tanto.
+    # 0 = abrir y cerrar en cada toma. Ver AudioRecorder.PREROLL_S.
+    "mic_keep_open_min": 5,
     "hotkey": "ctrl+windows",
     "ducking_percentage": 30,
     "custom_vocabulary": "",

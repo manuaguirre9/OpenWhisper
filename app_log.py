@@ -3,7 +3,8 @@ Log a archivo para el exe (que no tiene consola): todo lo que la app imprime
 va también a %APPDATA%/OpenWhisper/openwhisper.log con hora, para poder
 diagnosticar una toma que anduvo mal sin tener que reproducirla.
 
-El archivo se trunca al arrancar si pasa de 2 MB.
+Al arrancar, si pasa de 2 MB, se guarda como openwhisper.log.1 y se empieza
+uno nuevo (ver rotate).
 """
 import os
 import sys
@@ -68,12 +69,21 @@ class _Tee:
         return self._file.fileno()
 
 
-def install():
+def rotate(path=LOG_PATH, max_bytes=MAX_BYTES):
+    """Si el log pasó el tope, pasa a ser `<log>.1` (pisando el anterior).
+
+    Antes se BORRABA: justo el historial que sirvió para encontrar las 55
+    tomas perdidas por el índice del micrófono (ver audio_devices.py). Así
+    siempre quedan entre 2 y 4 MB de historia."""
     try:
-        if os.path.exists(LOG_PATH) and os.path.getsize(LOG_PATH) > MAX_BYTES:
-            os.remove(LOG_PATH)
-    except Exception:
+        if os.path.exists(path) and os.path.getsize(path) > max_bytes:
+            os.replace(path, path + ".1")
+    except Exception:  # noqa: BLE001 - abierto por otra instancia, etc.
         pass
+
+
+def install():
+    rotate()
     try:
         console_out = sys.stdout if sys.stdout is not None else None
         console_err = sys.stderr if sys.stderr is not None else None

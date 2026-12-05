@@ -40,6 +40,19 @@ class SettingsWindow(QWidget):
         self.mic_combo = QComboBox()        # se llena en showEvent
         layout.addLayout(self._labeled_row("Micrófono", self.mic_combo))
 
+        # --- Micrófono tibio (ver AudioRecorder.PREROLL_S) ---
+        self.keep_open_combo = QComboBox()
+        for minutes, label in ((0, "No: abrirlo en cada toma"), (1, "1 minuto"),
+                               (5, "5 minutos"), (15, "15 minutos"), (60, "1 hora")):
+            self.keep_open_combo.addItem(label, userData=minutes)
+        idx = self.keep_open_combo.findData(self.config.get("mic_keep_open_min", 5))
+        self.keep_open_combo.setCurrentIndex(idx if idx >= 0 else 2)
+        self.keep_open_combo.setToolTip(
+            "Después de dictar, el micrófono queda abierto este tiempo: la toma "
+            "siguiente empieza al instante y no pierde la primera sílaba. "
+            "Mientras tanto Windows muestra el indicador de micrófono en uso.")
+        layout.addLayout(self._labeled_row("Mantener el micrófono abierto", self.keep_open_combo))
+
         # --- Idioma ---
         self.lang_combo = QComboBox()
         self.languages = {"es": "Español", "en": "Inglés", "auto": "Autodetectar"}
@@ -304,6 +317,7 @@ class SettingsWindow(QWidget):
             self.config["microphone"] = "default"
             self.config["microphone_name"] = None
             self.config["microphone_hostapi"] = None
+        self.config["mic_keep_open_min"] = self.keep_open_combo.currentData()
         self.config["language"] = self.lang_combo.currentData()
         self.config["model_size"] = self.model_combo.currentText()
         self.config["engine"] = self.engine_combo.currentData()
